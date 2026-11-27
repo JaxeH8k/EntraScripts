@@ -1,0 +1,106 @@
+// =====================================================================
+// Entra ID devices stuck in "Pending" registration state
+// Definition (per Microsoft Learn, how-to-hybrid-join-verify):
+//   Pending  = trustType == "ServerAd" AND profileType != "RegisteredDevice"
+//   Complete = trustType == "ServerAd" AND profileType == "RegisteredDevice"
+// =====================================================================
+
+
+// ---------------------------------------------------------------------
+// QUERY A — AUTHORITATIVE (recommended at 100k+ scale)
+// Source: a custom Log Analytics table fed by a scheduled Graph export
+//   GET /v1.0/devices?$select=id,deviceId,displayName,trustType,profileType,
+//       accountEnabled,operatingSystem,operatingSystemVersion,
+//       onPremisesSyncEnabled,onPremisesLastSyncDateTime,
+//       approximateLastSignInDateTime,registrationDateTime
+// pushed daily via the Logs Ingestion API (DCR).
+// "Days pending" is measured from the first snapshot that saw the device
+// pending, so it gets more accurate as snapshot history builds up.
+// ---------------------------------------------------------------------
+let StuckThreshold = 7d;          // how long before "pending" counts as "stuck"
+let SnapshotHistory = 90d;
+let Snapshots = EntraDevices_CL   // <VERIFY_THIS: your custom table name; column names below must match your DCR schema>
+    | where TimeGenerated > ago(SnapshotHistory);
+let FirstSeenPending = Snapshots
+    | where TrustType == "ServerAd" and ProfileType != "RegisteredDevice"
+    | summarize FirstSeenPending = min(TimeGenerated) by DeviceId;
+Snapshots
+| summarize arg_max(TimeGenerated, *) by DeviceId
+| where TimeGenerated > ago(2d)                       // drop objects deleted since last export
+| where TrustType == "ServerAd" and ProfileType != "RegisteredDevice"
+| join kind=inner FirstSeenPending on DeviceId
+| where now() - FirstSeenPending > StuckThreshold
+| extend DaysPending = datetime_diff('day', now(), FirstSeenPending)
+| extend AgeBucket = case(DaysPending <= 14, "07-14d",
+                          DaysPending <= 30, "15-30d",
+                          DaysPending <= 90, "31-90d",
+                                             "90d+")
+| project DisplayName, DeviceId, ObjectId = Id, AccountEnabled,
+          OperatingSystem, OperatingSystemVersion,
+          OnPremisesSyncEnabled, OnPremisesLastSyncDateTime,
+          ApproximateLastSignInDateTime, FirstSeenPending, DaysPending, AgeBucket
+| order by DaysPending desc;
+
+
+// --- A2: Fleet summary (run on its own, after the `let` lines above) ---
+// Use this first at scale to spot patterns (one OS build, one sync cycle, etc.)
+// ...same lets as above, then:
+// | summarize Devices = dcount(DeviceId) by AgeBucket, OperatingSystemVersion, AccountEnabled
+// | order by Devices desc
+
+
+// ---------------------------------------------------------------------
+// QUERY B — NO CUSTOM INGESTION (AuditLogs in Log Analytics / Sentinel)
+// Finds devices that Entra Connect Sync created ("Add device") and that
+// have no later registration-completion event.
+// LIMITS: only sees devices synced within the AuditLogs retention window;
+// devices that went pending before then are invisible. Use it to detect
+// NEW stuck devices, and Query A for the full inventory.
+// ---------------------------------------------------------------------
+let Lookback = 30d;               // keep within your AuditLogs retention
+let StuckThreshold = 3d;
+let SyncedAdds = AuditLogs
+    | where TimeGenerated > ago(Lookback)
+    | where OperationName == "Add device" and Result == "success"
+    | extend InitiatorUpn = tostring(InitiatedBy.user.userPrincipalName),
+             InitiatorApp = tostring(InitiatedBy.app.displayName)
+    // Entra Connect identity — legacy builds use a Sync_<server>_<guid>@ account,
+    // newer builds may use an application identity
+    | where InitiatorUpn startswith "Sync_" or InitiatorApp == "<VERIFY_THIS: Entra Connect app displayName in your tenant>"
+    | mv-expand Target = TargetResources
+    | where tostring(Target.type) == "Device"
+    | summarize SyncedTime = min(TimeGenerated)
+             by ObjectId = tostring(Target.id), DeviceName = tostring(Target.displayName);
+let Completed = AuditLogs
+    | where TimeGenerated > ago(Lookback)
+    | where OperationName == "<VERIFY_THIS: operation logged by Device Registration Service when hybrid join completes, e.g. 'Register device'>"
+          and Result == "success"
+    | mv-expand Target = TargetResources
+    | where tostring(Target.type) == "Device"
+    | summarize CompletedTime = max(TimeGenerated) by ObjectId = tostring(Target.id);
+SyncedAdds
+| join kind=leftanti Completed on ObjectId
+| where now() - SyncedTime > StuckThreshold
+| extend HoursSinceSync = datetime_diff('hour', now(), SyncedTime)
+| project DeviceName, ObjectId, SyncedTime, HoursSinceSync
+| order by SyncedTime asc;
+
+
+// ---------------------------------------------------------------------
+// QUERY C — DEVICE-SIDE CROSS-CHECK (Defender XDR Advanced Hunting)
+// Windows endpoints onboarded to MDE that report no Entra device ID.
+// That usually means the machine never finished hybrid join (the
+// device-side view of a Pending object). Join to Query A's output by
+// name to confirm.
+// ---------------------------------------------------------------------
+DeviceInfo
+| where Timestamp > ago(7d)
+| summarize arg_max(Timestamp, *) by DeviceId
+| where OnboardingStatus == "Onboarded"
+| where OSPlatform startswith "Windows"
+| where DeviceType == "Workstation"   // remove to include servers
+| where isempty(AadDeviceId)
+| where JoinType != "<VERIFY_THIS: JoinType value MDE reports for Entra-joined devices>"   // exclude cloud-only joined
+| project DeviceName, MdeDeviceId = DeviceId, JoinType, OSPlatform, OSVersion,
+          OSBuild, LoggedOnUsers, LastSeen = Timestamp
+| order by DeviceName asc
