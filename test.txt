@@ -1,0 +1,9 @@
+logman create trace usbtrace -o C:\Temp\usbtrace.etl -nb 128 640 -bs 128 -ets
+logman update trace usbtrace -p "Microsoft-Windows-USB-USBXHCI" 0xffffffffffffffff 0xff -ets
+logman update trace usbtrace -p "Microsoft-Windows-USB-UCX"     0xffffffffffffffff 0xff -ets
+logman update trace usbtrace -p "Microsoft-Windows-USB-USBHUB3" 0xffffffffffffffff 0xff -ets
+logman update trace usbtrace -p "<VERIFY_THIS: HID class provider name from the query above, e.g. Microsoft-Windows-Input-HIDCLASS>" 0xffffffffffffffff 0xff -ets
+
+:: Unplug the keyboard, wait 5 seconds, plug it in, wait for the failure
+
+logman stop usbtrace -ets
