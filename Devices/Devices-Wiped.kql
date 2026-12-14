@@ -1,0 +1,24 @@
+let lookback = 90d;
+let Wipes =
+    IntuneAuditLogs
+    | where TimeGenerated > ago(lookback)
+    | where OperationName has "wipe"      // confirm exact strings: IntuneAuditLogs | distinct OperationName
+    | extend P = todynamic(Properties)
+    | extend Initiator = coalesce(tostring(P.Actor.UPN), tostring(P.Actor.ApplicationName))
+    | mv-expand IntuneDeviceId = P.TargetObjectIds to typeof(string)
+    | project WipeTime = TimeGenerated, OperationName, ResultType, Initiator, IntuneDeviceId,
+              AuditDisplayName = tostring(P.TargetDisplayNames);
+let WipedIds = Wipes | distinct IntuneDeviceId;
+let PreWipeInventory =
+    IntuneDevices
+    | where TimeGenerated > ago(lookback + 7d)
+    | where DeviceId in (WipedIds)          // filter early – IntuneDevices is ~1 row/device/export at 100k+ scale
+    | project SnapshotTime = TimeGenerated, IntuneDeviceId = DeviceId, DeviceName, ManagedDeviceName,
+              AadDeviceId = ReferenceId, SerialNumber, UPN, JoinType, OS;
+Wipes
+| join kind=leftouter PreWipeInventory on IntuneDeviceId
+| where isempty(SnapshotTime) or SnapshotTime <= WipeTime   // only snapshots taken before the wipe
+| summarize arg_max(SnapshotTime, *) by IntuneDeviceId, WipeTime
+| project WipeTime, Initiator, OperationName, ResultType, DeviceName, ManagedDeviceName,
+          SerialNumber, AadDeviceId, UPN, JoinType, OS, IntuneDeviceId, SnapshotTime, AuditDisplayName
+| order by WipeTime desc
